@@ -1,6 +1,6 @@
 # SigmaOS-mint-executor
 
-Command Executor for SigmaOS inspired by Linux Mint
+Command Executor for SigmaOS SigmaOS-native component
 
 - **Category:** Utilities
 - **Engine:** executor

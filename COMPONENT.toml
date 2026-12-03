@@ -3,7 +3,7 @@ name = "SigmaOS-mint-executor"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Command Executor for SigmaOS inspired by Linux Mint"
+description = "Command Executor for SigmaOS SigmaOS-native component"
 upstream = []
 
 [contract]

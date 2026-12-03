@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! SigmaOS-mint-executor: mint executor component model.
 //!
 //! Real implementation: executors, events, validation, deterministic storage.
