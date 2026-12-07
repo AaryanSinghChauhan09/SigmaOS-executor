@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "SigmaOS-mint-executor"
+name = "SigmaOS-executor"
 version = "0.1.0"

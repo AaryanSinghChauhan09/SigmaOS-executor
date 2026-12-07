@@ -1,10 +1,10 @@
 [package]
-name = "SigmaOS-mint-executor"
+name = "SigmaOS-executor"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS mint-executor component"
+description = "SigmaOS executor component"
 
 [lib]
-name = "mint_executor"
+name = "executor"
 path = "src/lib.rs"
