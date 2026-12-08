@@ -1,164 +1,66 @@
-//! SigmaOS-executor — CLI over the persistent executor store.
-//!
-//! Commands:
-//!   executor add <id> <name> [kind] [detail]
-//!   executor list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
-//!
-//! Store location: `--store PATH`, `$SIGMAOS_EXECUTOR_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/executor.db`.
+use std::env;
+use std::time::Duration;
 
-use std::path::PathBuf;
-use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use executor::{Event, Executor, ExecutorStore};
-
-fn fail(msg: impl std::fmt::Display) -> ExitCode {
-    eprintln!("sigmaos-executor: {msg}");
-    ExitCode::FAILURE
-}
-
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-executor [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 executor add <id> <name> [kind] [detail]\n\
-         \x20 executor list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_EXECUTOR_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/executor.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/executor.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("executor.db"));
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() < 3 {
+        println!(
+            "usage: {} <program> [args...] [--timeout SECS] [--env K=V]... [--no-scrub]",
+            args[0]
+        );
+        return;
+    }
+    let program = args[1].clone();
     let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
+    let mut timeout = Some(Duration::from_secs(30));
+    let mut extra_env = std::collections::BTreeMap::new();
+    let mut scrub = true;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--timeout" => {
+                timeout = args
+                    .get(i + 1)
+                    .and_then(|s| s.parse().ok())
+                    .map(Duration::from_secs);
+                i += 2;
             }
-        } else {
-            rest.push(a.clone());
+            "--env" => {
+                if let Some(kv) = args.get(i + 1).and_then(|s| s.split_once('=')) {
+                    extra_env.insert(kv.0.to_string(), kv.1.to_string());
+                }
+                i += 2;
+            }
+            "--no-scrub" => {
+                scrub = false;
+                i += 1;
+            }
+            s => {
+                rest.push(s.to_string());
+                i += 1;
+            }
         }
     }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let req = executor::ExecRequest {
+        program,
+        args: rest,
+        env: extra_env,
+        timeout,
+        scrub_env: scrub,
+        ..Default::default()
     };
-    let mut store = match ExecutorStore::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "executor" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_executor(Executor {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+    match executor::execute(&req) {
+        Ok(r) => {
+            print!("{}", r.stdout);
+            eprint!("{}", r.stderr);
+            if r.timed_out {
+                eprintln!("[timed out after {:?}]", r.elapsed);
             }
-            Some("list") => {
-                for it in store.executors() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
-            }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("executors: {}", store.executor_count());
-            println!("events: {}", store.event_count());
+            std::process::exit(r.code.unwrap_or(if r.timed_out { 124 } else { 1 }));
         }
-        _ => usage(),
-    }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(127);
         }
     }
-    ExitCode::SUCCESS
 }

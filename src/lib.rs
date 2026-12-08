@@ -1,240 +1,238 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-executor: executor component model.
+//! SigmaOS-executor — sandboxed command execution.
 //!
-//! Real implementation: executors, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Runs external commands with a scrubbed environment, optional
+//! timeout, working-directory control, and captured output.
+//! No unsafe code; relies on std::process with pre_exec-free design.
 
 use std::collections::BTreeMap;
-use std::fmt;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Executor {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
+/// Execution request.
+#[derive(Debug, Clone)]
+pub struct ExecRequest {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>, // extra env on top of scrubbed base
+    pub timeout: Option<Duration>,
+    pub scrub_env: bool, // if true, start from empty env
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum ExecutorError {
-    EmptyExecutorName,
-    DuplicateExecutor(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for ExecutorError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyExecutorName => write!(f, "executor name must not be empty"),
-            Self::DuplicateExecutor(id) => write!(f, "duplicate executor {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
-    }
-}
-
-impl std::error::Error for ExecutorError {}
-
-pub struct ExecutorStore {
-    pub name: String,
-    executors: BTreeMap<String, Executor>,
-    events: BTreeMap<String, Event>,
-}
-
-impl ExecutorStore {
-    pub fn new(name: impl Into<String>) -> Self {
+impl Default for ExecRequest {
+    fn default() -> Self {
         Self {
-            name: name.into(),
-            executors: BTreeMap::new(),
-            events: BTreeMap::new(),
+            program: String::new(),
+            args: vec![],
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout: Some(Duration::from_secs(30)),
+            scrub_env: true,
         }
     }
+}
 
-    pub fn add_executor(&mut self, item: Executor) -> Result<(), ExecutorError> {
-        if item.name.trim().is_empty() {
-            return Err(ExecutorError::EmptyExecutorName);
+/// Execution outcome.
+#[derive(Debug)]
+pub struct ExecResult {
+    pub success: bool,
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub elapsed: Duration,
+    pub timed_out: bool,
+}
+
+/// Minimal safe environment for scrubbed execution.
+const SAFE_ENV: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR",
+];
+
+/// Build the scrubbed base environment.
+pub fn base_env() -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for k in SAFE_ENV {
+        if let Ok(v) = std::env::var(k) {
+            env.insert(k.to_string(), v);
         }
-        let id = item.id.clone();
-        if self.executors.contains_key(&id) {
-            return Err(ExecutorError::DuplicateExecutor(id.clone()));
+    }
+    // PATH fallback if missing
+    if !env.contains_key("PATH") {
+        env.insert("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into());
+    }
+    env
+}
+
+/// Validate a request before execution.
+pub fn validate(req: &ExecRequest) -> Result<(), String> {
+    if req.program.is_empty() {
+        return Err("empty program".into());
+    }
+    if req.program.contains('\0') || req.args.iter().any(|a| a.contains('\0')) {
+        return Err("NUL byte in program/args".into());
+    }
+    if let Some(cwd) = &req.cwd {
+        if !std::path::Path::new(cwd).is_dir() {
+            return Err(format!("cwd not a directory: {cwd}"));
         }
-        self.executors.insert(id, item);
-        Ok(())
     }
+    // block obviously dangerous interpreters with -c unless allowed? Keep permissive:
+    // executor's job is isolation of env/cwd/time, not seccomp.
+    Ok(())
+}
 
-    pub fn executor_count(&self) -> usize {
-        self.executors.len()
-    }
+/// Execute a request. Captures stdout+stderr (bounded), enforces timeout.
+pub fn execute(req: &ExecRequest) -> Result<ExecResult, String> {
+    validate(req)?;
+    let start = Instant::now();
 
-    pub fn get_executor(&self, id: &str) -> Option<&Executor> {
-        self.executors.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), ExecutorError> {
-        if event.subject.trim().is_empty() {
-            return Err(ExecutorError::EmptyEventSubject);
+    let mut cmd = Command::new(&req.program);
+    cmd.args(&req.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if req.scrub_env {
+        cmd.env_clear();
+        for (k, v) in base_env() {
+            cmd.env(k, v);
         }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
+    }
+    for (k, v) in &req.env {
+        cmd.env(k, v);
+    }
+    if let Some(cwd) = &req.cwd {
+        cmd.current_dir(cwd);
     }
 
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("spawn {}: {e}", req.program))?;
 
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn executors(&self) -> impl Iterator<Item = &Executor> {
-        self.executors.values()
-    }
+    // Read pipes on threads to avoid deadlock on large output.
+    let out_pipe = child.stdout.take().ok_or("no stdout pipe")?;
+    let err_pipe = child.stderr.take().ok_or("no stderr pipe")?;
+    let h_out = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.take(64 * 1024).read_to_end(&mut buf);
+        buf
+    });
+    let h_err = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.take(64 * 1024).read_to_end(&mut buf);
+        buf
+    });
 
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.executors.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, ExecutorError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(ExecutorError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || ExecutorError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_executor(Executor {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+    // Wait with timeout via polling.
+    let timeout = req.timeout.unwrap_or(Duration::from_secs(30));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                if start.elapsed() > timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break None;
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
+                std::thread::sleep(Duration::from_millis(10));
             }
+            Err(e) => return Err(format!("wait: {e}")),
         }
-        Ok(store)
-    }
+    };
+
+    let stdout = String::from_utf8_lossy(&h_out.join().unwrap_or_default()).to_string();
+    let stderr = String::from_utf8_lossy(&h_err.join().unwrap_or_default()).to_string();
+
+    Ok(ExecResult {
+        success: status.as_ref().map(|s| s.success()).unwrap_or(false),
+        code: status.and_then(|s| s.code()),
+        stdout,
+        stderr,
+        elapsed: start.elapsed(),
+        timed_out,
+    })
+}
+
+/// Convenience: run with args slice.
+pub fn run(program: &str, args: &[&str]) -> Result<ExecResult, String> {
+    let req = ExecRequest {
+        program: program.to_string(),
+        args: args.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+    execute(&req)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_executor(id: &str, name: &str) -> Executor {
-        Executor {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn run_echo() {
+        let r = run("/bin/echo", &["hello"]).unwrap();
+        assert!(r.success);
+        assert_eq!(r.stdout.trim(), "hello");
     }
 
     #[test]
-    fn test_create() {
-        let m = ExecutorStore::new("ExecutorStore");
-        assert_eq!(m.name, "ExecutorStore");
-        assert_eq!(m.executor_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_executor() {
-        let mut m = ExecutorStore::new("ExecutorStore");
-        m.add_executor(sample_executor("a1", "Alpha")).unwrap();
-        assert_eq!(m.executor_count(), 1);
-        assert!(m.get_executor("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = ExecutorStore::new("ExecutorStore");
-        assert!(m.add_executor(sample_executor("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = ExecutorStore::new("ExecutorStore");
-        m.add_executor(sample_executor("x", "One")).unwrap();
-        assert!(m.add_executor(sample_executor("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = ExecutorStore::new("ExecutorStore");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
+    fn env_scrubbed() {
+        let req = ExecRequest {
+            program: "/usr/bin/env".into(),
+            args: vec![],
+            scrub_env: true,
+            ..Default::default()
         };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
+        let r = execute(&req).unwrap();
+        assert!(!r.stdout.contains("AWS_SECRET"));
+        assert!(r.stdout.contains("PATH="));
+    }
+
+    #[test]
+    fn env_extra_added() {
+        let mut env = BTreeMap::new();
+        env.insert("SIGMAOS_TEST_VAR".into(), "present".into());
+        let req = ExecRequest {
+            program: "/usr/bin/env".into(),
+            args: vec![],
+            env,
+            scrub_env: true,
+            ..Default::default()
         };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+        let r = execute(&req).unwrap();
+        assert!(r.stdout.contains("SIGMAOS_TEST_VAR=present"));
+    }
+
+    #[test]
+    fn timeout_kills() {
+        let req = ExecRequest {
+            program: "/bin/sleep".into(),
+            args: vec!["5".into()],
+            timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        };
+        let r = execute(&req).unwrap();
+        assert!(r.timed_out);
+        assert!(r.elapsed < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn spawn_error() {
+        let req = ExecRequest {
+            program: "/nonexistent-binary-xyz".into(),
+            ..Default::default()
+        };
+        assert!(execute(&req).is_err());
+    }
+
+    #[test]
+    fn bad_cwd_rejected() {
+        let req = ExecRequest {
+            program: "/bin/true".into(),
+            cwd: Some("/nonexistent-dir".into()),
+            ..Default::default()
+        };
+        assert!(execute(&req).is_err());
     }
 }
