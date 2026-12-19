@@ -1,6 +1,6 @@
 ---
 name: sigmaos-executor-maintenance
-description: Maintain SigmaOS-executor (system): Command Executor for SigmaOS
+description: "Maintain SigmaOS-executor (system): Command Executor for SigmaOS"
 ---
 
 # SigmaOS-executor Maintenance & Parity Skill
