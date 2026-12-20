@@ -1,6 +1,6 @@
 # SigmaOS-executor
 
-Command Executor for SigmaOS SigmaOS-native component
+Command Executor for SigmaOS.
 
 ## Overview
 
