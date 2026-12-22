@@ -6,7 +6,7 @@ Command Executor for SigmaOS
 
 SigmaOS-executor is a SigmaOS component. **Language:** rust · **Tier:** 2 · **Stability:** beta
 
-**Provides:** `component`
+**Provides:** `sigmaos-executor`
 
 **Depends on:** `SigmaOS-system`
 
