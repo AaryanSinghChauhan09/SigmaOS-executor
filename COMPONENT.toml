@@ -4,6 +4,7 @@ tier = 2
 stability = "beta"
 language = "rust"
 description = "Command Executor for SigmaOS"
+license = "GPL-3.0-or-later"
 upstream = []
 
 [contract]
